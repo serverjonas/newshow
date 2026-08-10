@@ -1,0 +1,565 @@
+//! Pipeline (Auftrag §5–§11, §25):
+//!
+//! ```text
+//! Decoder → Frame Queue → Worker × N → Ready Queue → Master Clock → stdout
+//! ```
+//!
+//! - Die Frame-Queue ist begrenzt (kein unendliches RAM-Wachstum).
+//! - Worker rendern parallel; Ergebnisse werden über eine geordnete Ready-Queue
+//!   (BTreeMap nach Frame-Index) zusammengeführt.
+//! - Nur der Output-Thread schreibt nach stdout.
+//! - Die Master Clock entscheidet, welcher Frame angezeigt wird; überholte
+//!   Frames werden verworfen (Frame Dropping) — der Renderer kann die
+//!   Videogeschwindigkeit niemals verlangsamen.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Receiver;
+
+use crate::ansi::ColorMode;
+use crate::clock::Clock;
+use crate::decoder::RawFrame;
+use crate::render::{self, RendererKind};
+use crate::stats::Stats;
+use crate::terminal::{self, TermSize};
+
+/// Ziel-Layout in Bildpixeln (die Größe, auf die skaliert wird).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    pub pw: u32,
+    pub ph: u32,
+}
+
+impl Layout {
+    pub fn valid(&self) -> bool {
+        self.pw > 0 && self.ph > 0
+    }
+
+    pub fn text_rows(&self, kind: RendererKind) -> u32 {
+        match kind {
+            RendererKind::HalfBlock => (self.ph / 2).max(1),
+            RendererKind::Pixel => self.ph.max(1),
+        }
+    }
+}
+
+/// Berechnet das Layout aus Terminalgröße, Seitenverhältnis und Renderer.
+///
+/// Zeichenzellen sind ~2× so hoch wie breit. Der HalfBlock-Renderer packt
+/// 2 Pixel pro Zelle und kompensiert das; der Pixel-Renderer braucht den
+/// klassischen Faktor 0.5 (wie der Python-Prototyp).
+pub fn compute_layout(
+    term: TermSize,
+    aspect: f64,
+    kind: RendererKind,
+    width: Option<u32>,
+    height: Option<u32>,
+    aspect_factor: f64,
+    tty: bool,
+) -> Layout {
+    let cols = if tty {
+        width.unwrap_or(term.cols).min(term.cols).max(1)
+    } else {
+        width.unwrap_or(term.cols).max(1)
+    };
+    let rows_avail = if tty { term.rows } else { height.unwrap_or(term.rows) }.max(1);
+
+    let mult = match kind {
+        RendererKind::HalfBlock => aspect_factor,
+        RendererKind::Pixel => aspect_factor * 0.5,
+    };
+
+    let mut ph = (cols as f64 * aspect * mult).round() as u32;
+    let max_ph = match kind {
+        RendererKind::HalfBlock => rows_avail.saturating_mul(2),
+        RendererKind::Pixel => rows_avail,
+    };
+    if ph > max_ph {
+        ph = max_ph;
+    }
+    if kind == RendererKind::HalfBlock {
+        ph &= !1; // gerade machen
+    }
+    let min_ph = match kind {
+        RendererKind::HalfBlock => 2,
+        RendererKind::Pixel => 1,
+    };
+    Layout {
+        pw: cols,
+        ph: ph.max(min_ph),
+    }
+}
+
+// --- Ready-Queue (geordnet nach Frame-Index) ---
+
+pub struct ReadyFrame {
+    pub index: u64,
+    /// Zeitstempel (Auftrag §10: Frame { index, timestamp, ... }) — wird für
+    /// spätere Erweiterungen (PTS-basierte Clock, Audio) mitgeführt.
+    #[allow(dead_code)]
+    pub pts: f64,
+    pub buf: Vec<u8>,
+}
+
+pub struct ReadyMap {
+    map: Mutex<BTreeMap<u64, ReadyFrame>>,
+    cond: Condvar,
+}
+
+impl ReadyMap {
+    pub fn new() -> ReadyMap {
+        ReadyMap {
+            map: Mutex::new(BTreeMap::new()),
+            cond: Condvar::new(),
+        }
+    }
+
+    pub fn insert(&self, f: ReadyFrame) {
+        let mut g = self.map.lock().unwrap();
+        g.insert(f.index, f);
+        self.cond.notify_one();
+    }
+
+    /// Entnimmt den neuesten Frame mit `index <= target`.
+    /// Ältere Frames werden verworfen (Frame Dropping) und deren Buffer zur
+    /// Wiederverwendung zurückgegeben.
+    /// Rückgabe: (angezeigter Frame, verworfene Frames).
+    pub fn pop_newest_upto(&self, target: u64) -> (Option<ReadyFrame>, Vec<ReadyFrame>) {
+        let mut g = self.map.lock().unwrap();
+        let newest = match g.range(..=target).next_back() {
+            Some((&k, _)) => k,
+            None => return (None, Vec::new()),
+        };
+        let keys: Vec<u64> = g.range(..=newest).map(|(k, _)| *k).collect();
+        let mut keep = None;
+        let mut dropped = Vec::new();
+        for k in keys {
+            if let Some(f) = g.remove(&k) {
+                if k == newest {
+                    keep = Some(f);
+                } else {
+                    dropped.push(f);
+                }
+            }
+        }
+        (keep, dropped)
+    }
+
+    /// Entnimmt den ältesten Frame (unthrottled-Modus).
+    pub fn pop_oldest(&self) -> Option<ReadyFrame> {
+        let mut g = self.map.lock().unwrap();
+        if let Some((&k, _)) = g.iter().next() {
+            g.remove(&k)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.lock().unwrap().is_empty()
+    }
+
+    /// Wartet bis zu `dur`, außer ein Frame kommt früher.
+    pub fn wait(&self, dur: Duration) {
+        let _ = self.cond.wait_timeout(self.map.lock().unwrap(), dur);
+    }
+}
+
+// --- Buffer-Pool (Wiederverwendung der Ausgabe-Buffer) ---
+
+pub struct BufPool {
+    pool: Mutex<Vec<Vec<u8>>>,
+    max: usize,
+}
+
+impl BufPool {
+    pub fn new(max: usize) -> BufPool {
+        BufPool {
+            pool: Mutex::new(Vec::with_capacity(max)),
+            max: max.max(1),
+        }
+    }
+
+    pub fn checkout(&self) -> Vec<u8> {
+        self.pool.lock().unwrap().pop().unwrap_or_default()
+    }
+
+    pub fn give_back(&self, mut v: Vec<u8>) {
+        v.clear();
+        let mut g = self.pool.lock().unwrap();
+        if g.len() < self.max {
+            g.push(v);
+        }
+    }
+}
+
+// --- Worker ---
+
+pub fn worker_loop(
+    rx: Receiver<RawFrame>,
+    layout: Arc<Mutex<Layout>>,
+    ready: Arc<ReadyMap>,
+    pool: Arc<BufPool>,
+    kind: RendererKind,
+    mode: ColorMode,
+    stop: Arc<AtomicBool>,
+    stats: Arc<Stats>,
+) {
+    use ffmpeg_next::format::Pixel;
+    use ffmpeg_next::software::scaling::{Context as ScaleCtx, Flags};
+    use ffmpeg_next::util::frame::video::Video;
+
+    let mut scaler_key: Option<(Pixel, u32, u32, u32, u32)> = None;
+    let mut scaler: Option<ScaleCtx> = None;
+    let mut rgb = Video::empty();
+
+    while let Ok(raw) = rx.recv() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let lay = *layout.lock().unwrap();
+        if !lay.valid() {
+            continue;
+        }
+        let fmt = raw.frame.format();
+        let (fw, fh) = (raw.frame.width(), raw.frame.height());
+        let key = (fmt, fw, fh, lay.pw, lay.ph);
+        if scaler_key != Some(key) {
+            scaler_key = Some(key);
+            scaler = match ScaleCtx::get(fmt, fw, fh, Pixel::RGB24, lay.pw, lay.ph, Flags::BILINEAR) {
+                Ok(c) => Some(c),
+                Err(_) => None,
+            };
+        }
+        let s = match scaler.as_mut() {
+            Some(s) => s,
+            None => continue,
+        };
+        if s.run(&raw.frame, &mut rgb).is_err() {
+            rgb = Video::empty();
+            if s.run(&raw.frame, &mut rgb).is_err() {
+                continue;
+            }
+        }
+
+        let stride = rgb.stride(0);
+        let data = rgb.data(0);
+
+        let mut buf = pool.checkout();
+        buf.clear();
+        if buf.capacity() == 0 {
+            let est = (lay.pw as usize) * (lay.ph as usize) * 3 + 64;
+            buf.reserve(est);
+        }
+        let t0 = Instant::now();
+        render::render_frame(kind, data, lay.pw, stride, mode, &mut buf);
+        stats
+            .render_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+
+        ready.insert(ReadyFrame {
+            index: raw.index,
+            pts: raw.pts,
+            buf,
+        });
+        stats.rendered.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// --- Eingabe (Tastatur) ---
+
+pub fn input_thread(stop: Arc<AtomicBool>, clock: Arc<Clock>) {
+    let mut buf = [0u8; 32];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                thread::sleep(Duration::from_millis(4));
+            }
+            continue;
+        }
+        if n == 0 {
+            // kein Byte verfügbar (nicht-blockierend) oder EOF
+            thread::sleep(Duration::from_millis(4));
+            continue;
+        }
+        for &b in &buf[..n as usize] {
+            match b {
+                b'q' | b'Q' | 0x03 => {
+                    // q oder Ctrl+C → sofort beenden
+                    stop.store(true, Ordering::SeqCst);
+                    terminal::STOP.store(true, Ordering::SeqCst);
+                    return;
+                }
+                b' ' => clock.toggle(),
+                _ => {}
+            }
+        }
+    }
+}
+
+// --- Output-Loop (Master Clock) ---
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_output(
+    ready: Arc<ReadyMap>,
+    pool: Arc<BufPool>,
+    layout: Arc<Mutex<Layout>>,
+    clock: Arc<Clock>,
+    fps: f64,
+    kind: RendererKind,
+    stats: Arc<Stats>,
+    stop: Arc<AtomicBool>,
+    args: &crate::cli::Args,
+    term: TermSize,
+    tty: bool,
+    decoder_done: Arc<AtomicBool>,
+    aspect: f64,
+) {
+    use crate::stats::Reporter;
+
+    let mut reporter = Reporter::new();
+    let mut cur_layout = *layout.lock().unwrap();
+    let mut last_term = term;
+    let mut last_size_check = Instant::now();
+    let mut last_displayed: Option<u64> = None;
+
+    // Adaptive Qualität: Droprate über ein 2s-Fenster
+    let mut adap_dropped: u64 = 0;
+    let mut adap_total: u64 = 0;
+    let mut adap_last_check = Instant::now();
+
+    loop {
+        if stop.load(Ordering::SeqCst) || terminal::STOP.load(Ordering::SeqCst) {
+            break;
+        }
+
+        // --- Terminal-Resize erkennen (alle ~200 ms) ---
+        let now = Instant::now();
+        if now.duration_since(last_size_check) >= Duration::from_millis(200) {
+            last_size_check = now;
+            if let Some(ts) = terminal::size(1) {
+                if ts != last_term {
+                    last_term = ts;
+                    let new_layout = compute_layout(
+                        ts,
+                        aspect,
+                        kind,
+                        args.width,
+                        args.height,
+                        args.aspect,
+                        tty,
+                    );
+                    if new_layout != cur_layout {
+                        *layout.lock().unwrap() = new_layout;
+                        cur_layout = new_layout;
+                        if args.benchmark {
+                            eprintln!(
+                                "[bench] resize → {}x{} Zellen ({}x{} px)",
+                                ts.cols, ts.rows, new_layout.pw, new_layout.ph
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Adaptive Qualität ---
+        if args.adaptive
+            && now.duration_since(adap_last_check) >= Duration::from_secs(2)
+            && cur_layout.pw > 40
+            && cur_layout.ph > 20
+        {
+            adap_last_check = now;
+            let total = adap_total.max(1);
+            let rate = adap_dropped as f64 / total as f64;
+            if rate > 0.15 {
+                let pw = ((cur_layout.pw as f64) * 0.9) as u32;
+                let ph = ((cur_layout.ph as f64) * 0.9) as u32;
+                let mut nl = Layout { pw: pw.max(2), ph: ph.max(2) };
+                if kind == RendererKind::HalfBlock {
+                    nl.ph &= !1;
+                }
+                *layout.lock().unwrap() = nl;
+                cur_layout = nl;
+                eprintln!(
+                    "[adaptive] Überlast (Droprate {:.0}%): Auflösung → {}x{} px",
+                    rate * 100.0,
+                    nl.pw,
+                    nl.ph
+                );
+            }
+            adap_dropped = 0;
+            adap_total = 0;
+        }
+
+        // --- Frame auswählen (Master Clock) ---
+        let pos = clock.pos();
+        let target = (pos * fps) as u64;
+
+        let (frame, dropped) = if args.unthrottled {
+            // Ohne Uhr: ältesten Frame sofort anzeigen (Durchsatz messen)
+            (ready.pop_oldest(), Vec::new())
+        } else {
+            ready.pop_newest_upto(target)
+        };
+
+        stats
+            .dropped
+            .fetch_add(dropped.len() as u64, Ordering::Relaxed);
+        adap_dropped += dropped.len() as u64;
+        adap_total += dropped.len() as u64;
+        // Verworfenen Buffer wiederverwenden (kein unnötiger RAM-Umsatz)
+        for f in dropped {
+            pool.give_back(f.buf);
+        }
+
+        if let Some(frame) = frame {
+            let t0 = Instant::now();
+            if terminal::write_stdout(&frame.buf).is_err() {
+                break;
+            }
+            stats
+                .write_ns
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            stats
+                .out_bytes
+                .fetch_add(frame.buf.len() as u64, Ordering::Relaxed);
+            stats.displayed.fetch_add(1, Ordering::Relaxed);
+            adap_total += 1;
+            last_displayed = Some(frame.index);
+
+            if let Some(mf) = args.max_frames {
+                if stats.displayed() >= mf {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            }
+            pool.give_back(frame.buf);
+        }
+
+        // --- Warten bis zum nächsten Frame-Deadline ---
+        let next_index = last_displayed.map(|i| i + 1).unwrap_or(0);
+        let deadline = clock.deadline_for(next_index, fps);
+        let now = Instant::now();
+
+        if args.unthrottled {
+            if ready.is_empty() {
+                ready.wait(Duration::from_millis(2));
+            }
+        } else if let Some(wait) = deadline.checked_duration_since(now) {
+            if !wait.is_zero() {
+                let cap = wait.min(Duration::from_millis(20));
+                ready.wait(cap);
+            }
+        } else if ready.is_empty() {
+            // Deadline bereits erreicht, aber kein Frame verfügbar (Decoder
+            // hinkt) → kurz auf Frames warten statt busy-loopen.
+            ready.wait(Duration::from_millis(3));
+        }
+
+        // --- Video-Ende (EOF) ---
+        if decoder_done.load(Ordering::Relaxed) && ready.is_empty() {
+            if args.unthrottled {
+                // Ohne Uhr: sofort beenden, sobald alles angezeigt wurde
+                break;
+            }
+            let now = Instant::now();
+            let end = match last_displayed {
+                Some(i) => clock.deadline_for(i + 1, fps),
+                None => {
+                    // kein Frame je angezeigt: nach kurzer Wartezeit beenden
+                    if now.duration_since(reporter.started) > Duration::from_secs(1) {
+                        break;
+                    }
+                    clock.deadline_for(0, fps)
+                }
+            };
+            if now >= end {
+                break;
+            }
+            let w = end.saturating_duration_since(now).min(Duration::from_millis(20));
+            ready.wait(w);
+        }
+
+        // --- Periodischer Bericht ---
+        reporter.periodic(&stats, fps, args.unthrottled);
+    }
+
+    if args.benchmark {
+        reporter.final_report(&stats, fps);
+    } else {
+        eprintln!(
+            "show: {} Frames angezeigt, {} gedroppt, {:.2} s, {:.1} KB/s",
+            stats.displayed(),
+            stats.dropped(),
+            reporter.started.elapsed().as_secs_f64(),
+            stats.out_bytes() as f64 / 1024.0 / reporter.started.elapsed().as_secs_f64().max(1e-9)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_halfblock_matches_prototype() {
+        // 16:9-Video, 80 Zeichen breit, HalfBlock
+        // Prototyp: Höhe = 80 * (9/16) * 0.5 = 22.5 Zeilen
+        // HalfBlock: 2 Pixel/Zelle → ph = 80 * 0.5625 = 45 px (gerade: 44)
+        let term = TermSize { cols: 80, rows: 24 };
+        let l = compute_layout(term, 9.0 / 16.0, RendererKind::HalfBlock, None, None, 1.0, true);
+        assert_eq!(l.pw, 80);
+        assert_eq!(l.ph, 44);
+        assert_eq!(l.text_rows(RendererKind::HalfBlock), 22);
+    }
+
+    #[test]
+    fn layout_pixel_matches_prototype() {
+        let term = TermSize { cols: 80, rows: 24 };
+        let l = compute_layout(term, 9.0 / 16.0, RendererKind::Pixel, None, None, 1.0, true);
+        // Pixel: ph = 80 * 0.5625 * 0.5 = 22.5 → 23 (gerundet)
+        assert_eq!(l.ph, 23);
+    }
+
+    #[test]
+    fn layout_clamps_to_terminal_height() {
+        let term = TermSize { cols: 40, rows: 10 };
+        let l = compute_layout(term, 2.0, RendererKind::HalfBlock, None, None, 1.0, true);
+        // ph = 40*2 = 80, aber max = 10*2 = 20
+        assert_eq!(l.ph, 20);
+        assert_eq!(l.text_rows(RendererKind::HalfBlock), 10);
+    }
+
+    #[test]
+    fn ready_map_drops_stale_frames() {
+        let m = ReadyMap::new();
+        for i in 0..5u64 {
+            m.insert(ReadyFrame { index: i, pts: 0.0, buf: vec![i as u8] });
+        }
+        // target = 3 → neuester Frame ≤ 3 ist 3, 0..2 werden gedroppt
+        let (f, dropped) = m.pop_newest_upto(3);
+        assert_eq!(f.as_ref().map(|x| x.index), Some(3));
+        assert_eq!(dropped.len(), 3);
+        // 4 bleibt liegen
+        assert!(!m.is_empty());
+    }
+
+    #[test]
+    fn ready_map_when_target_below_all() {
+        let m = ReadyMap::new();
+        m.insert(ReadyFrame { index: 5, pts: 0.0, buf: vec![1] });
+        let (f, dropped) = m.pop_newest_upto(2);
+        assert!(f.is_none());
+        assert!(dropped.is_empty());
+        assert!(!m.is_empty());
+    }
+}

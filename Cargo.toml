@@ -1,0 +1,17 @@
+[package]
+name = "show"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance terminal video player in Rust (pure ANSI/Unicode output)"
+
+[dependencies]
+libc = "0.2"
+crossbeam-channel = "0.5"
+ffmpeg-next = { version = "7.0", features = ["build"] }
+
+[profile.release]
+opt-level = 3
+debug = false
+codegen-units = 1
+# Kein panic=abort: catch_unwind in main muss greifen, damit das Terminal
+# auch bei Panics zuverlässig wiederhergestellt wird (Auftrag §18).

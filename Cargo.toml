@@ -7,7 +7,18 @@ description = "High-performance terminal video player in Rust (pure ANSI/Unicode
 [dependencies]
 libc = "0.2"
 crossbeam-channel = "0.5"
-ffmpeg-next = { version = "7.0", features = ["build"] }
+ffmpeg-next = {
+    version = "9.1.0",
+    default-features = false,
+    features = [
+        "codec",
+        "format",
+        "filter",
+        "software-resampling",
+        "software-scaling",
+        "static"
+    ]
+}
 
 [profile.release]
 opt-level = 3

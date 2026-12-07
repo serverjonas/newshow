@@ -137,8 +137,12 @@ fn play(args: &Args, tty: bool) -> i32 {
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(stats::Stats::new());
     let (tx, rx) = crossbeam_channel::bounded(args.queue.max(2));
+    // Fertig gerenderte Frames warten hier auf ihren Anzeigezeitpunkt. Die
+    // Queue ist begrenzt (Buffer ≈ --queue Frames + je ein Frame pro Worker):
+    // ist sie voll, blockieren die Worker, die Frame-Queue zum Decoder füllt
+    // sich und das Dekodieren kommt zum Stehen, statt RAM zu verbrauchen.
     let pool = Arc::new(pipeline::BufPool::new(args.queue + workers));
-    let ready = Arc::new(pipeline::ReadyMap::new());
+    let ready = Arc::new(pipeline::ReadyMap::new(args.queue + workers));
 
     let dec_handle = decoder::spawn_decoder(ictx, tx, stop.clone(), stats.clone());
 

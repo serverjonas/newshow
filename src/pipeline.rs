@@ -6,7 +6,9 @@
 //!
 //! - Die Frame-Queue ist begrenzt (kein unendliches RAM-Wachstum).
 //! - Worker rendern parallel; Ergebnisse werden über eine geordnete Ready-Queue
-//!   (BTreeMap nach Frame-Index) zusammengeführt.
+//!   (BTreeMap nach Frame-Index) zusammengeführt. Auch diese Queue ist begrenzt
+//!   und bremst die Worker per Backpressure — sonst rendern sie das ganze Video
+//!   in den Speicher, weil die Master Clock nur wenige Frames pro Sekunde abholt.
 //! - Nur der Output-Thread schreibt nach stdout.
 //! - Die Master Clock entscheidet, welcher Frame angezeigt wird; überholte
 //!   Frames werden verworfen (Frame Dropping) — der Renderer kann die
@@ -108,20 +110,51 @@ pub struct ReadyFrame {
 pub struct ReadyMap {
     map: Mutex<BTreeMap<u64, ReadyFrame>>,
     cond: Condvar,
+    /// Maximale Anzahl fertig gerenderter Frames, die auf die Anzeige warten.
+    /// Ohne diese Grenze laufen die Worker dem Decoder und der Master Clock
+    /// unbegrenzt voraus: jedes gerenderte ANSI-Bild bleibt bis zu seinem
+    /// Anzeigezeitpunkt im Speicher (bei 320×100 Zellen ≈ 193 KB pro Frame).
+    cap: usize,
 }
 
 impl ReadyMap {
-    pub fn new() -> ReadyMap {
+    pub fn new(cap: usize) -> ReadyMap {
         ReadyMap {
             map: Mutex::new(BTreeMap::new()),
             cond: Condvar::new(),
+            cap: cap.max(1),
         }
     }
 
-    pub fn insert(&self, f: ReadyFrame) {
-        let mut g = self.map.lock().unwrap();
-        g.insert(f.index, f);
-        self.cond.notify_one();
+    /// Legt einen fertig gerenderten Frame ab und übt dabei Backpressure aus:
+    /// Ist die Queue voll, blockiert der Aufrufer, bis der Output-Thread einen
+    /// Frame entnimmt. Dadurch kommt der Decoder über die begrenzte Frame-Queue
+    /// zum Stehen, statt das ganze Video in den Speicher zu rendern.
+    ///
+    /// Ausnahme: Ein Frame, der älter ist als der älteste wartende Frame, wird
+    /// immer aufgenommen. Das ist der Frame, den die Uhr als nächsten braucht —
+    /// würde er abgewiesen, während alle wartenden Frames in der Zukunft liegen,
+    /// käme die Pipeline zum Stillstand (Deadlock).
+    ///
+    /// Gibt `Some(frame)` zurück, wenn der Frame wegen `stop` nicht mehr
+    /// aufgenommen wurde (der Aufrufer gibt dann den Buffer zurück).
+    pub fn insert(&self, f: ReadyFrame, stop: &AtomicBool) -> Option<ReadyFrame> {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Some(f);
+            }
+            let mut g = self.map.lock().unwrap();
+            let oldest = g.keys().next().copied();
+            if g.len() < self.cap || oldest.map_or(true, |o| f.index < o) {
+                g.insert(f.index, f);
+                drop(g);
+                self.cond.notify_all();
+                return None;
+            }
+            // Kurz (statt unbegrenzt) warten, damit `stop` zuverlässig
+            // bemerkt wird und der Thread beim Beenden nicht hängt.
+            let _ = self.cond.wait_timeout(g, Duration::from_millis(20));
+        }
     }
 
     /// Entnimmt den neuesten Frame mit `index <= target`.
@@ -146,17 +179,31 @@ impl ReadyMap {
                 }
             }
         }
+        drop(g);
+        // Platz für blockierte Worker (Backpressure)
+        self.cond.notify_all();
         (keep, dropped)
     }
 
     /// Entnimmt den ältesten Frame (unthrottled-Modus).
     pub fn pop_oldest(&self) -> Option<ReadyFrame> {
         let mut g = self.map.lock().unwrap();
-        if let Some((&k, _)) = g.iter().next() {
+        let f = if let Some((&k, _)) = g.iter().next() {
             g.remove(&k)
         } else {
             None
+        };
+        drop(g);
+        if f.is_some() {
+            self.cond.notify_all();
         }
+        f
+    }
+
+    /// Aktuelle Anzahl wartender Frames (Diagnose/Tests).
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.map.lock().unwrap().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -261,11 +308,19 @@ pub fn worker_loop(
             .render_ns
             .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
-        ready.insert(ReadyFrame {
-            index: raw.index,
-            pts: raw.pts,
-            buf,
-        });
+        let overflow = ready.insert(
+            ReadyFrame {
+                index: raw.index,
+                pts: raw.pts,
+                buf,
+            },
+            &stop,
+        );
+        if let Some(f) = overflow {
+            // Abbruch (q/Ctrl+C, --frames): Buffer zurückgeben und Worker beenden.
+            pool.give_back(f.buf);
+            break;
+        }
         stats.rendered.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -539,11 +594,20 @@ mod tests {
         assert_eq!(l.text_rows(RendererKind::HalfBlock), 10);
     }
 
+    fn frame(i: u64) -> ReadyFrame {
+        ReadyFrame { index: i, pts: 0.0, buf: vec![i as u8] }
+    }
+
+    fn no_stop() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
     #[test]
     fn ready_map_drops_stale_frames() {
-        let m = ReadyMap::new();
+        let m = ReadyMap::new(8);
+        let s = no_stop();
         for i in 0..5u64 {
-            m.insert(ReadyFrame { index: i, pts: 0.0, buf: vec![i as u8] });
+            assert!(m.insert(frame(i), &s).is_none());
         }
         // target = 3 → neuester Frame ≤ 3 ist 3, 0..2 werden gedroppt
         let (f, dropped) = m.pop_newest_upto(3);
@@ -555,11 +619,66 @@ mod tests {
 
     #[test]
     fn ready_map_when_target_below_all() {
-        let m = ReadyMap::new();
-        m.insert(ReadyFrame { index: 5, pts: 0.0, buf: vec![1] });
+        let m = ReadyMap::new(8);
+        let s = no_stop();
+        assert!(m.insert(frame(5), &s).is_none());
         let (f, dropped) = m.pop_newest_upto(2);
         assert!(f.is_none());
         assert!(dropped.is_empty());
         assert!(!m.is_empty());
+    }
+
+    /// Kern des RAM-Fixes: eine volle Ready-Queue blockiert den Producer, bis
+    /// der Output-Thread Frames entnimmt (Backpressure bis zum Decoder).
+    #[test]
+    fn ready_map_blocks_when_full() {
+        let m = std::sync::Arc::new(ReadyMap::new(2));
+        let s = no_stop();
+        assert!(m.insert(frame(0), &s).is_none());
+        assert!(m.insert(frame(1), &s).is_none());
+
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let (m2, d2) = (m.clone(), done.clone());
+        let h = std::thread::spawn(move || {
+            let s = no_stop();
+            m2.insert(frame(2), &s);
+            d2.store(true, Ordering::SeqCst);
+        });
+
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "insert muss blockieren, solange die Queue voll ist"
+        );
+        assert_eq!(m.len(), 2, "Queue darf die Kapazität nicht überschreiten");
+
+        let (f, _dropped) = m.pop_newest_upto(10);
+        assert_eq!(f.map(|x| x.index), Some(1));
+        h.join().unwrap();
+        assert!(done.load(Ordering::SeqCst), "nach dem Entnehmen muss insert weiterlaufen");
+        assert_eq!(m.len(), 1);
+    }
+
+    /// Ein Frame, der älter ist als alles Wartende, muss auch bei voller Queue
+    /// hinein — sonst wartet die Uhr auf genau diesen Frame (Deadlock).
+    #[test]
+    fn ready_map_accepts_older_frame_when_full() {
+        let m = ReadyMap::new(2);
+        let s = no_stop();
+        assert!(m.insert(frame(5), &s).is_none());
+        assert!(m.insert(frame(6), &s).is_none());
+        assert!(m.insert(frame(4), &s).is_none(), "älterer Frame darf nicht blockieren");
+        assert_eq!(m.len(), 3);
+    }
+
+    #[test]
+    fn ready_map_insert_stops_when_requested() {
+        let m = ReadyMap::new(1);
+        let s = no_stop();
+        assert!(m.insert(frame(0), &s).is_none());
+        let stop = AtomicBool::new(true);
+        let back = m.insert(frame(1), &stop);
+        assert_eq!(back.map(|f| f.index), Some(1), "abgebrochener Frame muss zurückkommen");
+        assert_eq!(m.len(), 1);
     }
 }

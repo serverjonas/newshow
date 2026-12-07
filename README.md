@@ -26,7 +26,7 @@ VIDEO → Decoder (FFmpeg, Thread)
          ↓
       Worker × N (skalieren + ANSI-Rendern, parallel)
          ↓
-      Ready Queue (geordnet nach Frame-ID)
+      Ready Queue (begrenzt, geordnet nach Frame-ID)
          ↓
       Master Clock (entscheidet, welcher Frame angezeigt wird)
          ↓
@@ -39,6 +39,9 @@ VIDEO → Decoder (FFmpeg, Thread)
   schnell wie möglich in eine begrenzte Queue (kein unbegrenztes RAM-Wachstum).
 - **Worker** (`src/pipeline.rs`): skalieren mit FFmpeg `swscale` und rendern parallel;
   die Ergebnisse werden über eine `BTreeMap<frame_index, …>` in Reihenfolge gebracht.
+  Die Ready-Queue ist begrenzt (`--queue` Frames + ein Frame pro Worker); ist sie voll,
+  blockieren die Worker und bremsen über die Frame-Queue den Decoder — sonst würde der
+  Player dem Abspieltempo beliebig weit vorausrendern und den ganzen RAM füllen.
 - **Master Clock** (`src/clock.rs`): monotone Echtzeituhr; der Renderer kontrolliert die
   Uhr nie. Bei Überlast werden alte Frames verworfen statt das Video zu verlangsamen.
 - **Renderer** (`src/render.rs`): HalfBlock (▀, 2 Pixel/Zelle) und Pixel (1 Pixel/Zelle).
@@ -50,15 +53,20 @@ VIDEO → Decoder (FFmpeg, Thread)
 
 ## Bauen
 
+Voraussetzungen: Rust-Toolchain, **FFmpeg ≥ 9.0 mit Entwicklungs-Headern**,
+`pkg-config` sowie `clang`/libclang (bindgen erzeugt daraus die FFI-Bindings).
+FFmpeg wird **nicht** mitkompiliert, sondern dynamisch gelinkt:
+
 ```bash
-# Voraussetzungen: Rust, gcc, make, perl, git; für den bundled FFmpeg-Build wird
-# nasm empfohlen (x86-Asm). Falls RUSTC_WRAPPER gesetzt ist (z. B. sccache),
-# für den Build entfernen: env -u RUSTC_WRAPPER cargo build --release
-cargo build --release
+# Falls RUSTC_WRAPPER gesetzt ist (z. B. sccache), für den Build entfernen:
+env -u RUSTC_WRAPPER cargo build --release   # ~30 s
 ./target/release/show video.mp4
 ```
 
-Der erste Build kompiliert FFmpeg 7.1 aus dem Quellcode mit (dauert einige Minuten).
+Das Binary ist dadurch ~0,7 MB groß (statt ~26 MB mit statisch gebündeltem FFmpeg)
+und nutzt die Codec-/Hardware-Unterstützung des System-FFmpeg mit.
+
+Für Arch gibt es ein `PKGBUILD` (`depends=('ffmpeg')`, `makedepends=('rust' 'clang' 'pkg-config')`).
 
 ## CLI
 
@@ -116,7 +124,7 @@ Hardware-Dekodierung oder gezieltes Frame-Skipping im Decoder nötig.
 
 ## Abhängigkeiten
 
-- `ffmpeg-next` (FFmpeg 7.1, bundled gebaut)
+- `ffmpeg-next` 9.1 (System-FFmpeg ≥ 9.0, dynamisch über pkg-config)
 - `crossbeam-channel` (begrenzte Queues)
 - `libc` (Terminal-I/O, Signale)
 

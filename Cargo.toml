@@ -7,18 +7,10 @@ description = "High-performance terminal video player in Rust (pure ANSI/Unicode
 [dependencies]
 libc = "0.2"
 crossbeam-channel = "0.5"
-ffmpeg-next = {
-    version = "9.1.0",
-    default-features = false,
-    features = [
-        "codec",
-        "format",
-        "filter",
-        "software-resampling",
-        "software-scaling",
-        "static"
-    ]
-}
+# System-FFmpeg (>= 9.x) über pkg-config, dynamisch gelinkt – kein gebündelter
+# FFmpeg-Build. Voraussetzung: ffmpeg-Entwicklungspaket (libav*-dev) + pkg-config.
+# Kein `static`-Feature: Distro-Pakete liefern nur die Shared Libraries.
+ffmpeg-next = "9.1"
 
 [profile.release]
 opt-level = 3

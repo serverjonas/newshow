@@ -10,12 +10,32 @@ $ show video.mp4
 ```
 
 - `q` beendet sofort (ohne Enter), `Leertaste` pausiert/startet, `Ctrl+C` beendet sauber.
+- Pfeiltasten: `←`/`→` springen 10 s zurück/vor, `↑`/`↓` ändern die Geschwindigkeit
+  (1× → 2× → 3× …; unter 1× geht es auf 0.5×, von dort wieder auf 1×).
 - Die Wiedergabe bleibt **immer echtzeitkorrekt**: Die Master Clock bestimmt die
   Videoposition; überholte Frames werden verworfen (Frame Dropping). Ein langsamer
   Renderer kann das Video niemals verlangsamen.
 - Terminal-Resize wird automatisch erkannt; das Video wird neu skaliert, ohne Neustart.
 - Half-Block-Rendering: zwei Bildpixel pro Terminalzelle (▀ mit fg/bg) für doppelte
   vertikale Auflösung.
+
+## Steuerung
+
+| Taste | Wirkung |
+|---|---|
+| `Leertaste` | Pause / Weiter (Position bleibt erhalten) |
+| `←` / `→` | 10 s zurück / vor — echter Decoder-Sprung (Keyframe-genau, `avformat_seek_file`) |
+| `↑` / `↓` | Geschwindigkeit eine Stufe höher / niedriger |
+| `q`, `Ctrl+C` | beenden |
+
+Geschwindigkeitsstufen: `0.5× · 1× · 2× · 3× · 4× …` (max. 16×). Von 1× geht es
+abwärts auf 0.5× und von dort wieder auf 1× (nicht auf 1.5×). Die Uhr wird beim
+Umschalten neu verankert, die Position springt also nicht.
+
+Sprünge führt der Decoder-Thread aus (nur er besitzt den `AVFormatContext`). Jeder
+Sprung erhöht eine *Frame-Generation*: was vorher dekodiert oder gerendert wurde,
+ist damit veraltet und wird in der Pipeline verworfen, statt kurz falsche Bilder
+anzuzeigen.
 
 ## Architektur
 

@@ -2,7 +2,7 @@
 # Contributor: serverjonas <https://github.com/serverjonas>
 
 pkgname=newshow-git
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='High-performance terminal video player in Rust (pure ANSI/Unicode output)'
 arch=('x86_64' 'aarch64')
@@ -44,8 +44,8 @@ sha256sums=('SKIP')
 
 pkgver() {
   cd "$pkgname"
-  # Noch keine Upstream-Tags -> 0.1.0.r<commits>.g<hash>
-  printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+  # Noch keine Upstream-Tags -> 0.2.0.r<commits>.g<hash>
+  printf "0.2.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
 prepare() {

@@ -143,8 +143,10 @@ fn play(args: &Args, tty: bool) -> i32 {
     // sich und das Dekodieren kommt zum Stehen, statt RAM zu verbrauchen.
     let pool = Arc::new(pipeline::BufPool::new(args.queue + workers));
     let ready = Arc::new(pipeline::ReadyMap::new(args.queue + workers));
+    // Steuerkanal zum Decoder (Sprung-Anforderungen aus den Pfeiltasten).
+    let ctl = Arc::new(decoder::Control::new());
 
-    let dec_handle = decoder::spawn_decoder(ictx, tx, stop.clone(), stats.clone());
+    let dec_handle = decoder::spawn_decoder(ictx, tx, stop.clone(), stats.clone(), ctl.clone());
 
     let renderer_kind = args.renderer;
     let color_mode = args.color;
@@ -156,12 +158,13 @@ fn play(args: &Args, tty: bool) -> i32 {
         let pool = pool.clone();
         let stop = stop.clone();
         let stats = stats.clone();
+        let ctl = ctl.clone();
         worker_handles.push(
             std::thread::Builder::new()
                 .name(format!("worker{i}"))
                 .spawn(move || {
                     pipeline::worker_loop(
-                        rx, layout, ready, pool, renderer_kind, color_mode, stop, stats,
+                        rx, layout, ready, pool, renderer_kind, color_mode, stop, stats, ctl,
                     )
                 })
                 .expect("worker thread spawn"),
@@ -186,9 +189,11 @@ fn play(args: &Args, tty: bool) -> i32 {
     if tty {
         let stop = stop.clone();
         let clock = clock.clone();
+        let ctl = ctl.clone();
+        let duration = info.duration;
         std::thread::Builder::new()
             .name("input".into())
-            .spawn(move || pipeline::input_thread(stop, clock))
+            .spawn(move || pipeline::input_thread(stop, clock, ctl, duration))
             .expect("input thread spawn");
     }
 
@@ -203,6 +208,7 @@ fn play(args: &Args, tty: bool) -> i32 {
         args.renderer,
         stats,
         stop.clone(),
+        ctl.clone(),
         args,
         term,
         tty,

@@ -97,6 +97,12 @@ Optionen:
   --debug                Synonym für --benchmark
   --help, -h             diese Hilfe
   --version, -V          Version anzeigen
+
+Steuerung während der Wiedergabe:
+  Leertaste              Pause / Weiter
+  Pfeil links/rechts     10 s zurück / vor
+  Pfeil oben/unten       Geschwindigkeit +1 / -1 (1× → 2× → 3× …; unter 1×: 0.5×)
+  q, Ctrl+C              beenden
 "
     );
 }

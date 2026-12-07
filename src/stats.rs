@@ -111,7 +111,14 @@ impl Reporter {
 
     /// Periodischer Bericht (alle `interval` Sekunden). Gibt true zurück, wenn ein
     /// Bericht geschrieben wurde.
-    pub fn periodic(&mut self, stats: &Stats, target_fps: f64, unthrottled: bool) -> bool {
+    pub fn periodic(
+        &mut self,
+        stats: &Stats,
+        target_fps: f64,
+        unthrottled: bool,
+        pos: f64,
+        speed: f64,
+    ) -> bool {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_report).as_secs_f64();
         if elapsed < 2.0 {
@@ -126,8 +133,10 @@ impl Reporter {
         let out_per_s = (ob - self.last_out_bytes) as f64 / elapsed;
 
         eprintln!(
-            "[bench] t={:>6.1}s  eff={:>6.2} fps  target={:>5.1} fps  decoded={:<7} rendered={:<7} displayed={:<7} dropped={:<7}  out={:>7.1} KB/s  cpu={:>5.1}%  rss={} MiB",
+            "[bench] t={:>6.1}s  pos={:>7.2}s @ {:>4.1}x  eff={:>6.2} fps  target={:>5.1} fps  decoded={:<7} rendered={:<7} displayed={:<7} dropped={:<7}  out={:>7.1} KB/s  cpu={:>5.1}%  rss={} MiB",
             now.duration_since(self.started).as_secs_f64(),
+            pos,
+            speed,
             eff_fps,
             target_fps,
             stats.decoded(),

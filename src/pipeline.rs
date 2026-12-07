@@ -104,6 +104,8 @@ pub struct ReadyFrame {
     /// spätere Erweiterungen (PTS-basierte Clock, Audio) mitgeführt.
     #[allow(dead_code)]
     pub pts: f64,
+    /// Frame-Generation: Nach einem Sprung (Seek) ist alles davor veraltet.
+    pub gen: u64,
     pub buf: Vec<u8>,
 }
 
@@ -146,7 +148,12 @@ impl ReadyMap {
             let mut g = self.map.lock().unwrap();
             let oldest = g.keys().next().copied();
             if g.len() < self.cap || oldest.map_or(true, |o| f.index < o) {
-                g.insert(f.index, f);
+                // Unter demselben Index kann ein Frame einer neueren Generation
+                // liegen (nach einem Sprung) — dann gewinnt der neuere.
+                let keep = g.get(&f.index).map_or(true, |e| e.gen <= f.gen);
+                if keep {
+                    g.insert(f.index, f);
+                }
                 drop(g);
                 self.cond.notify_all();
                 return None;
@@ -157,19 +164,21 @@ impl ReadyMap {
         }
     }
 
-    /// Entnimmt den neuesten Frame mit `index <= target`.
+    /// Entnimmt den neuesten Frame der Generation `gen` mit `index <= target`.
     /// Ältere Frames werden verworfen (Frame Dropping) und deren Buffer zur
-    /// Wiederverwendung zurückgegeben.
+    /// Wiederverwendung zurückgegeben; Frames älterer Generationen (vor einem
+    /// Sprung) fliegen ebenfalls raus.
     /// Rückgabe: (angezeigter Frame, verworfene Frames).
-    pub fn pop_newest_upto(&self, target: u64) -> (Option<ReadyFrame>, Vec<ReadyFrame>) {
+    pub fn pop_newest_upto(&self, gen: u64, target: u64) -> (Option<ReadyFrame>, Vec<ReadyFrame>) {
         let mut g = self.map.lock().unwrap();
+        let mut dropped = Vec::new();
+        purge_stale(&mut g, gen, &mut dropped);
         let newest = match g.range(..=target).next_back() {
             Some((&k, _)) => k,
-            None => return (None, Vec::new()),
+            None => return (None, dropped),
         };
         let keys: Vec<u64> = g.range(..=newest).map(|(k, _)| *k).collect();
         let mut keep = None;
-        let mut dropped = Vec::new();
         for k in keys {
             if let Some(f) = g.remove(&k) {
                 if k == newest {
@@ -186,8 +195,10 @@ impl ReadyMap {
     }
 
     /// Entnimmt den ältesten Frame (unthrottled-Modus).
-    pub fn pop_oldest(&self) -> Option<ReadyFrame> {
+    pub fn pop_oldest(&self, gen: u64) -> Option<ReadyFrame> {
         let mut g = self.map.lock().unwrap();
+        let mut ignored = Vec::new();
+        purge_stale(&mut g, gen, &mut ignored);
         let f = if let Some((&k, _)) = g.iter().next() {
             g.remove(&k)
         } else {
@@ -213,6 +224,24 @@ impl ReadyMap {
     /// Wartet bis zu `dur`, außer ein Frame kommt früher.
     pub fn wait(&self, dur: Duration) {
         let _ = self.cond.wait_timeout(self.map.lock().unwrap(), dur);
+    }
+}
+
+/// Entfernt alle Frames, deren Generation nicht mehr aktuell ist (Sprünge).
+fn purge_stale(
+    map: &mut BTreeMap<u64, ReadyFrame>,
+    gen: u64,
+    out: &mut Vec<ReadyFrame>,
+) {
+    let stale: Vec<u64> = map
+        .iter()
+        .filter(|(_, f)| f.gen != gen)
+        .map(|(k, _)| *k)
+        .collect();
+    for k in stale {
+        if let Some(f) = map.remove(&k) {
+            out.push(f);
+        }
     }
 }
 
@@ -255,6 +284,7 @@ pub fn worker_loop(
     mode: ColorMode,
     stop: Arc<AtomicBool>,
     stats: Arc<Stats>,
+    ctl: Arc<crate::decoder::Control>,
 ) {
     use ffmpeg_next::format::Pixel;
     use ffmpeg_next::software::scaling::{Context as ScaleCtx, Flags};
@@ -267,6 +297,11 @@ pub fn worker_loop(
     while let Ok(raw) = rx.recv() {
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        // Nach einem Sprung sind bereits dekodierte Frames veraltet: nicht
+        // rendern, sondern verwerfen.
+        if raw.gen != ctl.generation() {
+            continue;
         }
         let lay = *layout.lock().unwrap();
         if !lay.valid() {
@@ -312,6 +347,7 @@ pub fn worker_loop(
             ReadyFrame {
                 index: raw.index,
                 pts: raw.pts,
+                gen: raw.gen,
                 buf,
             },
             &stop,
@@ -327,7 +363,71 @@ pub fn worker_loop(
 
 // --- Eingabe (Tastatur) ---
 
-pub fn input_thread(stop: Arc<AtomicBool>, clock: Arc<Clock>) {
+/// Tastenkürzel während der Wiedergabe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Quit,
+    Pause,
+    SeekBack,
+    SeekForward,
+    SpeedUp,
+    SpeedDown,
+}
+
+/// Sprungweite der Pfeiltasten links/rechts in Sekunden.
+pub const SEEK_STEP: f64 = 10.0;
+
+/// Wertet stdin-Bytes aus. Unvollständige Escape-Sequenzen (die z. B. durch
+/// read()-Grenzen zerteilt werden) bleiben im Puffer, bis der Rest ankommt.
+pub fn parse_keys(buf: &mut Vec<u8>) -> Vec<Key> {
+    let mut keys = Vec::new();
+    let mut i = 0usize;
+    while i < buf.len() {
+        match buf[i] {
+            0x1b => {
+                // Pfeiltasten: ESC [ A/B/C/D (bzw. ESC O ... in manchen Terminals)
+                if i + 1 >= buf.len() {
+                    break;
+                }
+                let intro = buf[i + 1];
+                if intro != b'[' && intro != b'O' {
+                    i += 2; // Alt+<Taste> o. Ä. → ignorieren
+                    continue;
+                }
+                if i + 2 >= buf.len() {
+                    break; // Sequenz noch unvollständig
+                }
+                match buf[i + 2] {
+                    b'A' => keys.push(Key::SpeedUp),
+                    b'B' => keys.push(Key::SpeedDown),
+                    b'C' => keys.push(Key::SeekForward),
+                    b'D' => keys.push(Key::SeekBack),
+                    _ => {}
+                }
+                i += 3;
+            }
+            b'q' | b'Q' | 0x03 => {
+                keys.push(Key::Quit);
+                i += 1;
+            }
+            b' ' => {
+                keys.push(Key::Pause);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    buf.drain(..i);
+    keys
+}
+
+pub fn input_thread(
+    stop: Arc<AtomicBool>,
+    clock: Arc<Clock>,
+    ctl: Arc<crate::decoder::Control>,
+    duration: Option<f64>,
+) {
+    let mut pending: Vec<u8> = Vec::with_capacity(64);
     let mut buf = [0u8; 32];
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -346,19 +446,39 @@ pub fn input_thread(stop: Arc<AtomicBool>, clock: Arc<Clock>) {
             thread::sleep(Duration::from_millis(4));
             continue;
         }
-        for &b in &buf[..n as usize] {
-            match b {
-                b'q' | b'Q' | 0x03 => {
+        pending.extend_from_slice(&buf[..n as usize]);
+        for key in parse_keys(&mut pending) {
+            match key {
+                Key::Quit => {
                     // q oder Ctrl+C → sofort beenden
                     stop.store(true, Ordering::SeqCst);
                     terminal::STOP.store(true, Ordering::SeqCst);
                     return;
                 }
-                b' ' => clock.toggle(),
-                _ => {}
+                Key::Pause => clock.toggle(),
+                Key::SeekBack => seek(&clock, &ctl, -SEEK_STEP, duration),
+                Key::SeekForward => seek(&clock, &ctl, SEEK_STEP, duration),
+                Key::SpeedUp => {
+                    clock.speed_up();
+                }
+                Key::SpeedDown => {
+                    clock.speed_down();
+                }
             }
         }
     }
+}
+
+/// Setzt die Uhr auf `pos + delta` (geklemmt an Anfang/Ende) und fordert beim
+/// Decoder denselben Sprung an.
+fn seek(clock: &Clock, ctl: &crate::decoder::Control, delta: f64, duration: Option<f64>) {
+    let mut t = clock.pos() + delta;
+    if let Some(d) = duration {
+        t = t.min(d - 0.05);
+    }
+    let t = t.max(0.0);
+    clock.seek_to(t);
+    ctl.request_seek(t);
 }
 
 // --- Output-Loop (Master Clock) ---
@@ -373,6 +493,7 @@ pub fn run_output(
     kind: RendererKind,
     stats: Arc<Stats>,
     stop: Arc<AtomicBool>,
+    ctl: Arc<crate::decoder::Control>,
     args: &crate::cli::Args,
     term: TermSize,
     tty: bool,
@@ -386,6 +507,7 @@ pub fn run_output(
     let mut last_term = term;
     let mut last_size_check = Instant::now();
     let mut last_displayed: Option<u64> = None;
+    let mut gen = ctl.generation();
 
     // Adaptive Qualität: Droprate über ein 2s-Fenster
     let mut adap_dropped: u64 = 0;
@@ -395,6 +517,16 @@ pub fn run_output(
     loop {
         if stop.load(Ordering::SeqCst) || terminal::STOP.load(Ordering::SeqCst) {
             break;
+        }
+
+        // Nach einem Sprung (Pfeiltasten) beginnt eine neue Frame-Generation:
+        // alte Frames werden in pop_* verworfen, die Anzeige-Zeitachse wird auf
+        // die neue Position gesetzt (sonst würde die Deadline der alten
+        // Frame-Nummer weit in der Zukunft liegen und das Bild einfrieren).
+        let cur_gen = ctl.generation();
+        if cur_gen != gen {
+            gen = cur_gen;
+            last_displayed = None;
         }
 
         // --- Terminal-Resize erkennen (alle ~200 ms) ---
@@ -462,9 +594,9 @@ pub fn run_output(
 
         let (frame, dropped) = if args.unthrottled {
             // Ohne Uhr: ältesten Frame sofort anzeigen (Durchsatz messen)
-            (ready.pop_oldest(), Vec::new())
+            (ready.pop_oldest(gen), Vec::new())
         } else {
-            ready.pop_newest_upto(target)
+            ready.pop_newest_upto(gen, target)
         };
 
         stats
@@ -545,7 +677,7 @@ pub fn run_output(
         }
 
         // --- Periodischer Bericht ---
-        reporter.periodic(&stats, fps, args.unthrottled);
+        reporter.periodic(&stats, fps, args.unthrottled, clock.pos(), clock.speed());
     }
 
     if args.benchmark {
@@ -595,7 +727,11 @@ mod tests {
     }
 
     fn frame(i: u64) -> ReadyFrame {
-        ReadyFrame { index: i, pts: 0.0, buf: vec![i as u8] }
+        ReadyFrame { index: i, pts: 0.0, gen: 0, buf: vec![i as u8] }
+    }
+
+    fn frame_gen(i: u64, gen: u64) -> ReadyFrame {
+        ReadyFrame { index: i, pts: 0.0, gen, buf: vec![i as u8] }
     }
 
     fn no_stop() -> AtomicBool {
@@ -610,7 +746,7 @@ mod tests {
             assert!(m.insert(frame(i), &s).is_none());
         }
         // target = 3 → neuester Frame ≤ 3 ist 3, 0..2 werden gedroppt
-        let (f, dropped) = m.pop_newest_upto(3);
+        let (f, dropped) = m.pop_newest_upto(0, 3);
         assert_eq!(f.as_ref().map(|x| x.index), Some(3));
         assert_eq!(dropped.len(), 3);
         // 4 bleibt liegen
@@ -622,7 +758,7 @@ mod tests {
         let m = ReadyMap::new(8);
         let s = no_stop();
         assert!(m.insert(frame(5), &s).is_none());
-        let (f, dropped) = m.pop_newest_upto(2);
+        let (f, dropped) = m.pop_newest_upto(0, 2);
         assert!(f.is_none());
         assert!(dropped.is_empty());
         assert!(!m.is_empty());
@@ -652,7 +788,7 @@ mod tests {
         );
         assert_eq!(m.len(), 2, "Queue darf die Kapazität nicht überschreiten");
 
-        let (f, _dropped) = m.pop_newest_upto(10);
+        let (f, _dropped) = m.pop_newest_upto(0, 10);
         assert_eq!(f.map(|x| x.index), Some(1));
         h.join().unwrap();
         assert!(done.load(Ordering::SeqCst), "nach dem Entnehmen muss insert weiterlaufen");
@@ -671,6 +807,26 @@ mod tests {
         assert_eq!(m.len(), 3);
     }
 
+    /// Nach einem Sprung dürfen Frames der alten Generation nicht mehr
+    /// angezeigt werden, auch wenn sie noch in der Queue liegen.
+    #[test]
+    fn ready_map_drops_frames_of_older_generation() {
+        let m = ReadyMap::new(8);
+        let s = no_stop();
+        assert!(m.insert(frame_gen(10, 0), &s).is_none());
+        assert!(m.insert(frame_gen(11, 0), &s).is_none());
+        assert!(m.insert(frame_gen(200, 1), &s).is_none());
+
+        let (f, dropped) = m.pop_newest_upto(1, 199);
+        assert!(f.is_none(), "Frames der alten Generation dürfen nicht erscheinen");
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(m.len(), 1);
+
+        let (f, dropped) = m.pop_newest_upto(1, 200);
+        assert_eq!(f.map(|x| x.index), Some(200));
+        assert!(dropped.is_empty());
+    }
+
     #[test]
     fn ready_map_insert_stops_when_requested() {
         let m = ReadyMap::new(1);
@@ -680,5 +836,47 @@ mod tests {
         let back = m.insert(frame(1), &stop);
         assert_eq!(back.map(|f| f.index), Some(1), "abgebrochener Frame muss zurückkommen");
         assert_eq!(m.len(), 1);
+    }
+
+    // --- Tastatur ---
+
+    #[test]
+    fn parse_keys_maps_arrows_and_space() {
+        let mut buf = b"\x1b[A\x1b[B\x1b[D\x1b[C q".to_vec();
+        assert_eq!(
+            parse_keys(&mut buf),
+            vec![
+                Key::SpeedUp,
+                Key::SpeedDown,
+                Key::SeekBack,
+                Key::SeekForward,
+                Key::Pause,
+                Key::Quit
+            ]
+        );
+        assert!(buf.is_empty(), "verarbeitete Bytes müssen aus dem Puffer verschwinden");
+    }
+
+    /// Escape-Sequenzen können durch read()-Grenzen zerteilt werden.
+    #[test]
+    fn parse_keys_waits_for_incomplete_escape_sequence() {
+        let mut buf = vec![0x1b];
+        assert!(parse_keys(&mut buf).is_empty());
+        assert_eq!(buf, vec![0x1b], "unvollständige Sequenz muss im Puffer bleiben");
+
+        buf.push(b'[');
+        assert!(parse_keys(&mut buf).is_empty());
+        assert_eq!(buf.len(), 2);
+
+        buf.push(b'C');
+        assert_eq!(parse_keys(&mut buf), vec![Key::SeekForward]);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn parse_keys_ignores_unknown_sequences() {
+        let mut buf = b"\x1b[Zx\x1bOA".to_vec();
+        assert_eq!(parse_keys(&mut buf), vec![Key::SpeedUp]);
+        assert!(buf.is_empty());
     }
 }

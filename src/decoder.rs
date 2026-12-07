@@ -3,13 +3,18 @@
 //! Der Decoder läuft in einem eigenen Thread, dekodiert so schnell wie möglich
 //! und schiebt Frames in eine begrenzte Queue. Die Master Clock entscheidet,
 //! welche Frames tatsächlich angezeigt werden (Frame Dropping passiert später).
+//!
+//! Sprünge (`Control::request_seek`) führt nur dieser Thread aus, weil er das
+//! `AVFormatContext` besitzt. Jeder Sprung erhöht die Frame-Generation; alles,
+//! was vor dem Sprung dekodiert wurde, ist damit veraltet und wird in der
+//! Pipeline verworfen.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{SendTimeoutError, Sender};
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::media::Type;
 use ffmpeg_next::util::frame::video::Video;
@@ -43,7 +48,53 @@ impl VideoInfo {
 pub struct RawFrame {
     pub index: u64,
     pub pts: f64,
+    /// Generation des Frames (siehe `Control::generation`).
+    pub gen: u64,
     pub frame: Video,
+}
+
+/// Steuerkanal von der Eingabe-Schleife zum Decoder-Thread.
+///
+/// Suchen (`seek`) können nur dort ausgeführt werden, wo das `AVFormatContext`
+/// liegt; der Rest des Programms bekommt hier nur eine Anforderung.
+pub struct Control {
+    seek: Mutex<Option<f64>>,
+    gen: AtomicU64,
+}
+
+impl Control {
+    pub fn new() -> Control {
+        Control {
+            seek: Mutex::new(None),
+            gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Fordert einen Sprung auf `t` Sekunden an. Bereits dekodierte/gerenderte
+    /// Frames gehören damit zu einer alten Generation und werden verworfen.
+    pub fn request_seek(&self, t: f64) {
+        *self.seek.lock().unwrap() = Some(t.max(0.0));
+        self.gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn seek_pending(&self) -> bool {
+        self.seek.lock().unwrap().is_some()
+    }
+
+    fn take_seek(&self) -> Option<f64> {
+        self.seek.lock().unwrap().take()
+    }
+
+    /// Aktuelle Generation — Frames mit anderer Generation sind veraltet.
+    pub fn generation(&self) -> u64 {
+        self.gen.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Control::new()
+    }
 }
 
 /// Öffnet die Datei, sucht den Videostream und liefert Metadaten + Input-Handle.
@@ -119,14 +170,57 @@ pub fn spawn_decoder(
     tx: Sender<RawFrame>,
     stop: Arc<AtomicBool>,
     stats: Arc<Stats>,
+    ctl: Arc<Control>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("decoder".into())
-        .spawn(move || decode_loop(ictx, tx, stop, stats))
+        .spawn(move || decode_loop(ictx, tx, stop, stats, ctl))
         .expect("decoder thread spawn")
 }
 
-fn decode_loop(mut ictx: Input, tx: Sender<RawFrame>, stop: Arc<AtomicBool>, stats: Arc<Stats>) {
+enum SendOutcome {
+    Sent,
+    /// Kanal geschlossen oder `stop` gesetzt → Decoder beenden.
+    Done,
+    /// Ein Seek steht an; der übergebene Frame ist damit veraltet.
+    Seek,
+}
+
+/// Schickt einen Frame in die Frame-Queue und übt dabei Backpressure aus.
+///
+/// Das Warten ist bewusst kurz (statt unbegrenzt), damit der Decoder auch bei
+/// voller Queue auf Abbruch und Sprungwünsche reagieren kann: blockiert er in
+/// einer vollen Queue, könnte ein Seek im Pausenzustand nie ausgeführt werden.
+fn send_frame(
+    tx: &Sender<RawFrame>,
+    mut raw: RawFrame,
+    stop: &AtomicBool,
+    ctl: &Control,
+) -> SendOutcome {
+    loop {
+        match tx.send_timeout(raw, Duration::from_millis(20)) {
+            Ok(()) => return SendOutcome::Sent,
+            Err(SendTimeoutError::Timeout(f)) => {
+                raw = f;
+                if stop.load(Ordering::Relaxed) {
+                    return SendOutcome::Done;
+                }
+                if ctl.seek_pending() {
+                    return SendOutcome::Seek;
+                }
+            }
+            Err(SendTimeoutError::Disconnected(_)) => return SendOutcome::Done,
+        }
+    }
+}
+
+fn decode_loop(
+    mut ictx: Input,
+    tx: Sender<RawFrame>,
+    stop: Arc<AtomicBool>,
+    stats: Arc<Stats>,
+    ctl: Arc<Control>,
+) {
     // Stream-Referenzen und Decoder in einem eigenen Block beschaffen, damit die
     // (immutable) Borrows enden, bevor ictx.packets() (&mut) verwendet wird.
     let (stream_index, mut decoder, fps) = {
@@ -147,84 +241,137 @@ fn decode_loop(mut ictx: Input, tx: Sender<RawFrame>, stop: Arc<AtomicBool>, sta
         (index, decoder, fps)
     };
 
-    let mut packets = ictx.packets();
     let mut index: u64 = 0;
+    let mut gen = ctl.generation();
+    let mut eof_sent = false;
 
-    'outer: while !stop.load(Ordering::Relaxed) {
-        match packets.next() {
-            Some((stream, packet)) => {
+    'outer: loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // Sprung ausführen — hier ist der Paket-Iterator (und damit die
+        // &mut-Leihe auf ictx) garantiert beendet.
+        if let Some(t) = ctl.take_seek() {
+            // `..` = voller Zeitbereich; FFmpeg landet auf dem Keyframe davor.
+            // Ein fehlgeschlagener Seek (Format ohne Seek-Support) wird still
+            // übergangen, damit die Wiedergabe weiterläuft.
+            if ictx.seek((t * 1_000_000.0) as i64, ..).is_ok() {
+                decoder.flush();
+            }
+            // Auch wenn das Format kein Seek unterstützt: Position und
+            // Generation übernehmen, damit die Pipeline konsistent bleibt.
+            index = (t * fps).round() as u64;
+            gen = ctl.generation();
+            eof_sent = false;
+            continue;
+        }
+
+        let mut abort = false;
+        {
+            let mut packets = ictx.packets();
+            while let Some((stream, packet)) = packets.next() {
+                if stop.load(Ordering::Relaxed) {
+                    break 'outer;
+                }
                 if stream.index() != stream_index {
                     continue;
                 }
-                let t0 = Instant::now();
                 if let Err(e) = decoder.send_packet(&packet) {
                     if e == FfmpegError::Eof {
                         break;
                     }
                     continue; // sonst: Paket überspringen
                 }
-                // Alle Frames zu diesem Paket abholen. FFmpeg dekodiert in
-                // send_packet; die Paketzeit wird kumulativ auf die Frames
-                // verteilt (Frame k bekommt die Zeit seit Frame k-1).
-                let mut prev = Duration::ZERO;
-                loop {
-                    let mut out = Video::empty();
-                    match decoder.receive_frame(&mut out) {
-                        Ok(()) => {
-                            let now = Instant::now();
-                            let dt = now.duration_since(t0) - prev;
-                            prev = now.duration_since(t0);
-                            let pts = index as f64 / fps;
-                            let raw = RawFrame { index, pts, frame: out };
-                            index += 1;
-                            stats
-                                .decode_ns
-                                .fetch_add(dt.as_nanos() as u64, Ordering::Relaxed);
-                            stats.decoded.fetch_add(1, Ordering::Relaxed);
-                            let tq = Instant::now();
-                            if tx.send(raw).is_err() {
-                                break 'outer; // Kanal geschlossen → Ende
-                            }
-                            let qw = tq.elapsed().as_nanos() as u64;
-                            stats.queue_wait_ns.fetch_add(qw, Ordering::Relaxed);
-                            stats.queue_wait_count.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(_) => break, // EAGAIN oder Fehler → nächstes Paket
-                    }
-                }
-            }
-            None => break,
-        }
-    }
-
-    // Decoder leeren (Frames am Ende des Streams)
-    if !stop.load(Ordering::Relaxed) {
-        let _ = decoder.send_eof();
-        loop {
-            let mut out = Video::empty();
-            let t0 = Instant::now();
-            match decoder.receive_frame(&mut out) {
-                Ok(()) => {
-                    let pts = index as f64 / fps;
-                    let raw = RawFrame { index, pts, frame: out };
-                    index += 1;
-                    stats
-                        .decode_ns
-                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    stats.decoded.fetch_add(1, Ordering::Relaxed);
-                    let tq = Instant::now();
-                    if tx.send(raw).is_err() {
+                match pull_frames(&mut decoder, &mut index, gen, fps, &tx, &stats, &stop, &ctl) {
+                    Pull::Ok => {}
+                    Pull::Done => break 'outer,
+                    Pull::Seek => {
+                        abort = true;
                         break;
                     }
-                    stats
-                        .queue_wait_ns
-                        .fetch_add(tq.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    stats.queue_wait_count.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(_) => break,
+                if abort {
+                    break;
+                }
+                // Sprungwünsche werden zwischen zwei Paketen ausgeführt. Ohne
+                // diese Prüfung würde der Decoder erst am Dateiende wieder an
+                // den Schleifenkopf kommen und den Sprung nie bemerken.
+                if ctl.seek_pending() {
+                    abort = true;
+                    break;
+                }
             }
         }
+
+        if abort {
+            continue; // oben wird der Sprung ausgeführt
+        }
+
+        // Paketquelle erschöpft: Decoder leeren und Restframes abholen.
+        if !eof_sent {
+            eof_sent = true;
+            let _ = decoder.send_eof();
+            match pull_frames(&mut decoder, &mut index, gen, fps, &tx, &stats, &stop, &ctl) {
+                Pull::Done => break 'outer,
+                Pull::Seek | Pull::Ok => continue,
+            }
+        }
+
+        break;
     }
 
     // tx wird gedroppt → Kanal geschlossen → Worker sehen das Ende
+}
+
+enum Pull {
+    Ok,
+    Done,
+    Seek,
+}
+
+/// Holt alle aktuell verfügbaren Frames aus dem Decoder und liefert sie ein.
+#[allow(clippy::too_many_arguments)]
+fn pull_frames(
+    decoder: &mut ffmpeg_next::codec::decoder::Video,
+    index: &mut u64,
+    gen: u64,
+    fps: f64,
+    tx: &Sender<RawFrame>,
+    stats: &Stats,
+    stop: &AtomicBool,
+    ctl: &Control,
+) -> Pull {
+    loop {
+        let mut out = Video::empty();
+        let t0 = Instant::now();
+        match decoder.receive_frame(&mut out) {
+            Ok(()) => {
+                stats
+                    .decode_ns
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let pts = *index as f64 / fps;
+                let raw = RawFrame {
+                    index: *index,
+                    pts,
+                    gen,
+                    frame: out,
+                };
+                *index += 1;
+                stats.decoded.fetch_add(1, Ordering::Relaxed);
+                let tq = Instant::now();
+                let outcome = send_frame(tx, raw, stop, ctl);
+                stats
+                    .queue_wait_ns
+                    .fetch_add(tq.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                stats.queue_wait_count.fetch_add(1, Ordering::Relaxed);
+                match outcome {
+                    SendOutcome::Sent => {}
+                    SendOutcome::Done => return Pull::Done,
+                    SendOutcome::Seek => return Pull::Seek,
+                }
+            }
+            Err(_) => return Pull::Ok, // EAGAIN oder Fehler → nächstes Paket
+        }
+    }
 }
